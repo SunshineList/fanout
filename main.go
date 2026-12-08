@@ -79,7 +79,17 @@ func main() {
 		log.Printf("节点链接后端: %s", p.Describe())
 	}
 
-	mgr := NewManager(*maxSlots, *workDir)
+	// 出口数上限：命令行显式给了 -max 就以命令行为准，否则用面板里存的值。
+	// 都要先于建 Manager 决定，恢复旧隧道时用的上限才是对的。
+	maxExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "max" {
+			maxExplicit = true
+		}
+	})
+	effectiveMax := resolveMaxSlots(*maxSlots, maxExplicit, readStoredMaxSlots(*workDir))
+	mgr := NewManager(effectiveMax, *workDir)
+	log.Printf("出口数上限: %d", effectiveMax)
 	log.Printf("正在拉取节点列表...")
 	if n, err := mgr.RefreshNodes(); err != nil {
 		log.Printf("拉取失败（可在 Web 界面重试）: %v", err)
@@ -136,10 +146,12 @@ func main() {
 	mux.HandleFunc("/api/panel/client/del", apiClientDelete(mgr))
 	mux.HandleFunc("/api/panel/client/reset", apiClientReset(mgr))
 	mux.HandleFunc("/api/panel/mode", apiPanelMode(*workDir))
-	mux.HandleFunc("/api/sub", apiSub)
-	mux.HandleFunc("/api/sub/reset", apiSubReset)
+	mux.HandleFunc("/api/sub", apiSub(mgr))
+	mux.HandleFunc("/api/sub/reset", apiSubReset(mgr))
 	// 订阅本体走免登录（见 auth.go 的放行），口令在 handleSub 里验
 	mux.HandleFunc("/sub", handleSub(mgr))
+	// SOCKS5 出口订阅，跟节点链接订阅共用同一串口令
+	mux.HandleFunc("/socks", handleSocksSub(mgr))
 
 	auth, created, err := NewAuth(*workDir)
 	if err != nil {
@@ -168,10 +180,17 @@ func main() {
 	if err != nil {
 		log.Fatalf("加载 Web 设置失败: %v", err)
 	}
+	// 命令行显式给了 -max 就以命令行为准，并写回设置，
+	// 让面板上显示的就是真实上限（跟 -web 一个道理）。
+	if maxExplicit && webCfg.MaxSlots != effectiveMax {
+		if err := setMaxSlots(effectiveMax); err != nil {
+			log.Printf("写回出口数上限失败: %v", err)
+		}
+	}
 
 	srv := newWebServer(StripBasePath(auth.Wrap(mux)))
-	// 设置面板：改密码 / 改路径 / 改端口 / 改本地监听。
-	mux.HandleFunc("/api/settings", apiSettings(auth, srv))
+	// 设置面板：改密码 / 改路径 / 改端口 / 改本地监听 / 改出口数上限。
+	mux.HandleFunc("/api/settings", apiSettings(auth, srv, mgr))
 	mux.HandleFunc("/api/update/check", apiUpdateCheck)
 	mux.HandleFunc("/api/update/apply", apiUpdateApply)
 
@@ -321,13 +340,14 @@ func apiCred(m *Manager) http.HandlerFunc {
 
 // apiSettings 管理界面自身的设置：改密码 / 改路径 / 改端口 / 改本地监听。
 // GET 返回当前值（不含明文口令）；POST 按传入的字段逐项应用，任一项失败即整体回报。
-func apiSettings(auth *Auth, srv *webServer) http.HandlerFunc {
+func apiSettings(auth *Auth, srv *webServer, mgr *Manager) http.HandlerFunc {
 	type settingsReq struct {
 		Password        *string `json:"password"`         // 非空则改口令
 		BasePath        *string `json:"base_path"`        // 提供即改访问路径（空串=去掉前缀）
 		Port            *int    `json:"port"`             // 提供即改监听端口
 		ListenAddr      *string `json:"listen_addr"`      // 提供即改监听地址
 		ResidentialOnly *bool   `json:"residential_only"` // 提供即改"只用家宽"
+		MaxSlots        *int    `json:"max_slots"`        // 提供即改出口数上限
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
@@ -335,6 +355,12 @@ func apiSettings(auth *Auth, srv *webServer) http.HandlerFunc {
 			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
 				return
+			}
+			if in.MaxSlots != nil {
+				if err := validateMaxSlots(*in.MaxSlots); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
 			}
 
 			// 改口令
@@ -351,10 +377,17 @@ func apiSettings(auth *Auth, srv *webServer) http.HandlerFunc {
 					return
 				}
 			}
-			// 改"只用家宽"。放在改端口之前：applyWebSettings 会整份覆盖设置，
-			// 顺序颠倒会把这个开关写回旧值。
+			// 改"只用家宽"。
 			if in.ResidentialOnly != nil {
 				if err := setResidentialOnly(*in.ResidentialOnly); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+					return
+				}
+			}
+			// 改出口数上限：落盘 + 立即生效，不用重启。
+			// 已经在跑的出口不受影响，只是之后新建出口的上限跟着变。
+			if in.MaxSlots != nil {
+				if err := mgr.updateMaxSlots(*in.MaxSlots); err != nil {
 					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 					return
 				}
@@ -386,6 +419,7 @@ func apiSettings(auth *Auth, srv *webServer) http.HandlerFunc {
 			"listen_addr":      listen,
 			"has_password":     true,
 			"residential_only": cfg.residentialOnly(),
+			"max_slots":        mgr.MaxSlots(),
 			"version":          version,
 		})
 	}
